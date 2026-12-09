@@ -1,21 +1,46 @@
-protected $primaryKey = 'registration_id';
+<?php
 
-protected $fillable = [
-    'event_id',
-    'user_id',
-    'presale_id',
-    'ticket_code',
-    'quantity',
-    'total_price',
-    'payment_proof',
-    'status',
-    'verified_at',
-    'checked_in_at',
-    'cancelled_at',
-];
+namespace App\Models;
 
-protected $casts = [
-    'verified_at' => 'datetime',
-    'checked_in_at' => 'datetime',
-    'cancelled_at' => 'datetime',
-];
+use Illuminate\Database\Eloquent\Model;
+
+class Registration extends Model
+{
+    protected $table = 'registrations';
+
+    protected $primaryKey = 'registration_id';
+
+    protected $fillable = [
+        'event_id', 'user_id', 'quantity', 'status', 'verified_at', 'checked_in_at', 'cancelled_at'
+    ];
+    
+    protected $casts = [
+        'quantity' => 'integer',
+        'verified_at' => 'datetime',
+        'checked_in_at' => 'datetime',
+        'cancelled_at' => 'datetime'
+    ];
+
+    public function event(){
+        return $this->belongsTo(Event::class, 'event_id');
+    }
+
+    public function user(){
+        return $this->belongsTo(User::class, 'user_id');
+    }
+
+    public function ticket()
+    {
+        return $this->hasOne(Ticket::class, 'registration_id', 'registration_id');
+    }
+
+    public function tickets()
+    {
+        return $this->hasMany(Ticket::class, 'registration_id', 'registration_id');
+    }
+
+    public function transaction()
+    {
+        return $this->hasOne(Transaction::class, 'registration_id', 'registration_id');
+    }
+}
