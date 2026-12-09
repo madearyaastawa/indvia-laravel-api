@@ -236,27 +236,68 @@ class EventController extends Controller
         }
     }
 
-    public function show(Request $request, string $id)
+    public function show(Request $request, string $event)
     {
-        $event = $this->findEventByIdOrSlug($id);
+        self::expireOverdueRegistrations();
 
-        if (!$event) {
-            return response()->json(['message' => 'Event not found'], 404);
+        $relations = ['category', 'organizer'];
+        if (method_exists(Event::class, 'presales')) {
+            $relations[] = 'presales';
+        }
+        if (method_exists(Event::class, 'tickets')) {
+            $relations[] = 'tickets';
         }
 
-        if (strtolower($event->status) === 'draft') {
-            $user = $request->user('sanctum');
-            $isOwnerOrAdmin = $user && (
-                (int) $user->role_id === 1 ||
-                (int) $event->organizer_id === (int) $user->user_id
-            );
+        $query = Event::with($relations);
 
-            if (!$isOwnerOrAdmin) {
-                return response()->json(['message' => 'Acara belum dipublikasikan.'], 404);
-            }
+        $item = ctype_digit($event)
+            ? $query->where('event_id', (int) $event)->first()
+            : $query->where('slug', $event)->first();
+
+        if (!$item) {
+            return response()->json([
+                'message' => 'Acara tidak ditemukan.',
+            ], 404);
         }
 
-        return response()->json($event);
+        // Cek user login secara opsional (karena route /events/{event} bersifat publik)
+        $user = auth('sanctum')->user();
+        $isOwnerOrAdmin = $user && (
+            (int) $user->role_id === 1 ||
+            (int) $user->user_id === (int) $item->organizer_id
+        );
+
+        // Acara berstatus draft hanya boleh dilihat oleh Organizer pemilik atau Admin
+        if (strtolower((string) $item->status) === 'draft' && !$isOwnerOrAdmin) {
+            return response()->json([
+                'message' => 'Acara belum dipublikasikan.',
+            ], 404);
+        }
+
+        $activeStatuses = ['pending', 'pending_payment', 'approved', 'paid'];
+
+        $bookedTickets = (int) DB::table('registrations')
+            ->where('event_id', $item->event_id)
+            ->whereIn('status', $activeStatuses)
+            ->sum('quantity');
+
+        $item->registrations_sum_quantity = $bookedTickets;
+        $item->tickets_sold = $bookedTickets;
+        $item->remaining_quota = max(0, (int) $item->quota - $bookedTickets);
+
+        // Hitung kuota tiket yang sudah dipesan participant yang sedang login (maksimal 5)
+        if ($user) {
+            $userBooked = (int) DB::table('registrations')
+                ->where('event_id', $item->event_id)
+                ->where('user_id', $user->user_id)
+                ->whereIn('status', $activeStatuses)
+                ->sum('quantity');
+
+            $item->user_booked_tickets = $userBooked;
+            $item->user_remaining_limit = max(0, 5 - $userBooked);
+        }
+
+        return response()->json($item);
     }
 
     public function update(Request $request, string $id)
