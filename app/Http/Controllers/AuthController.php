@@ -5,31 +5,10 @@ namespace App\Http\Controllers;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
 
 class AuthController extends Controller
 {
-    private function verifyCaptcha(?string $token, ?string $ip): void
-    {
-        if (!$token) {
-            throw ValidationException::withMessages([
-                'captcha_token' => ['Harap centang verifikasi CAPTCHA terlebih dahulu.'],
-            ]);
-        }
-
-        $response = Http::asForm()->post('https://www.google.com/recaptcha/api/siteverify', [
-            'secret' => env('RECAPTCHA_SECRET_KEY'),
-            'response' => $token,
-            'remoteip' => $ip,
-        ]);
-
-        if (!$response->successful() || !$response->json('success')) {
-            throw ValidationException::withMessages([
-                'captcha_token' => ['Verifikasi CAPTCHA gagal atau sudah kedaluwarsa. Silakan ulangi.'],
-            ]);
-        }
-    }
     public function register(Request $request)
     {
         $validated = $request->validate([
@@ -57,10 +36,7 @@ class AuthController extends Controller
         $request->validate([
             'email' => 'required|string|email',
             'password' => 'required|string|max:100',
-            'captcha_token' => 'required|string',
         ]);
-
-        $this->verifyCaptcha($request->captcha_token, $request->ip());
 
         $user = User::with('role')->where('email', $request->email)->first();
 
