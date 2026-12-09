@@ -340,6 +340,40 @@ class EventController extends Controller
             ? $this->generateUniqueSlug($request->title, $event->event_id)
             : $event->slug;
 
+        self::expireOverdueRegistrations($event->event_id);
+
+        $currentStatus = strtolower($event->status);
+        if (in_array($currentStatus, ['completed', 'cancelled'], true)) {
+            return response()->json([
+                'message' => 'Acara yang sudah selesai (Completed) atau dibatalkan (Cancelled) bersifat final dan tidak dapat diubah lagi.',
+            ], 422);
+        }
+
+        // Hitung total tiket aktif terjual (SUM quantity)
+        $soldTickets = (int) $event->registrations()
+            ->whereIn('status', ['pending', 'pending_payment', 'approved', 'paid'])
+            ->sum('quantity');
+
+        $newStatus = strtolower($request->input('status', $currentStatus));
+        $this->validateStatusTransition($currentStatus, $newStatus, $soldTickets);
+
+        // Kunci kategori & jadwal jika sudah ada tiket terjual
+        if ($soldTickets > 0) {
+            if ((int) $request->category_id !== (int) $event->category_id) {
+                return response()->json([
+                    'message' => 'Kategori acara tidak dapat diubah karena sudah ada peserta yang mendaftar.',
+                ], 422);
+            }
+
+            $oldDatetime = Carbon::parse($event->event_datetime)->format('Y-m-d H:i:s');
+            $newDatetime = Carbon::parse($request->event_datetime)->format('Y-m-d H:i:s');
+            if ($oldDatetime !== $newDatetime) {
+                return response()->json([
+                    'message' => 'Jadwal acara tidak dapat diubah karena sudah ada tiket yang dipesan/terjual.',
+                ], 422);
+            }
+        }
+
         try {
             DB::transaction(function () use ($request, $event, $slug, $finalImages) {
                 $event->update([
@@ -422,5 +456,70 @@ class EventController extends Controller
                 'message' => 'Acara tidak dapat dihapus karena sudah memiliki riwayat pendaftaran peserta.',
             ], 422);
         }
+    }
+
+    public static function expireOverdueRegistrations(?int $eventId = null): void
+    {
+        DB::table('registrations')
+            ->when($eventId, fn ($q) => $q->where('event_id', $eventId))
+            ->whereIn('status', ['pending', 'pending_payment'])
+            ->where('created_at', '<=', now()->subHours(2))
+            ->update([
+                'status' => 'expired',
+                'cancelled_at' => now(),
+                'updated_at' => now(),
+            ]);
+    }
+
+    private function validateStatusTransition(string $currentStatus, string $newStatus, int $soldTickets): void
+    {
+        if ($currentStatus === $newStatus) {
+            return;
+        }
+
+        $allowedTransitions = [
+            'draft' => ['published'],
+            'published' => $soldTickets === 0 ? ['draft', 'ongoing', 'cancelled'] : ['ongoing', 'cancelled'],
+            'ongoing' => ['completed'],
+            'completed' => [],
+            'cancelled' => [],
+        ];
+
+        $allowed = $allowedTransitions[$currentStatus] ?? [];
+
+        if (!in_array($newStatus, $allowed, true)) {
+            if ($currentStatus === 'published' && $newStatus === 'draft' && $soldTickets > 0) {
+                throw ValidationException::withMessages([
+                    'status' => ['Acara tidak dapat dikembalikan ke Draft karena sudah memiliki pendaftar.'],
+                ]);
+            }
+
+            throw ValidationException::withMessages([
+                'status' => ["Perubahan status dari '{$currentStatus}' ke '{$newStatus}' tidak diizinkan."],
+            ]);
+        }
+    }
+
+    public function reports(Request $request)
+    {
+        self::expireOverdueRegistrations();
+        $user = $request->user();
+
+        $query = Event::with(['category'])
+            ->withCount($this->activeRegistrationsCountConstraint()) // Jumlah transaksi / akun
+            ->withSum($this->activeRegistrationsCountConstraint(), 'quantity') // Total tiket terjual
+            ->withSum([
+                'registrations as total_revenue' => function ($q) {
+                    $q->whereIn('status', ['approved', 'paid']);
+                },
+            ], 'total_price') // Sesuaikan dengan nama kolom total bayar di tabel registrations kamu
+            ->whereIn('status', ['published', 'ongoing', 'completed', 'cancelled'])
+            ->orderByDesc('event_datetime');
+
+        if ((int) $user->role_id === 2) {
+            $query->where('organizer_id', $user->user_id);
+        }
+
+        return response()->json($query->get());
     }
 }

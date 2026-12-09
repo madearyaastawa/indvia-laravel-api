@@ -43,6 +43,14 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/tickets', [TicketController::class, 'index']);
     Route::get('/tickets/{ticket}', [TicketController::class, 'show']);
 
+    Route::get('/my-tickets', [RegistrationController::class, 'myTickets']);
+    Route::post('/registrations', [RegistrationController::class, 'store']);
+    Route::post('/registrations/{id}/payment-proof', [RegistrationController::class, 'uploadPaymentProof']);
+    Route::patch('/registrations/{id}/verify', [RegistrationController::class, 'verifyPayment']);
+    Route::patch('/registrations/{id}/cancel', [RegistrationController::class, 'cancel']);
+    Route::get('/events/{eventId}/participants', [RegistrationController::class, 'eventParticipants']);
+    Route::post('/checker/scan', [RegistrationController::class, 'checkIn']);
+
     // Khusus Participant
     Route::middleware('role:participant')->group(function () {
         Route::post('/registrations', [RegistrationController::class, 'store']);
@@ -57,6 +65,7 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/events/{eventId}/checkers', [EventCheckerController::class, 'store']);
         Route::delete('/events/{eventId}/checkers/{userId}', [EventCheckerController::class, 'destroy']);
         Route::post('/ai/generate-description', [AiController::class, 'generateDescription'])->middleware('throttle:15,1');
+        // Route::get('/organizer/reports', [EventController::class, 'reports']);
     });
 
     // Dashboard, statistik & scan QR (khusus Checker, Organizer & Admin)
