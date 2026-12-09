@@ -92,4 +92,61 @@ class UserController extends Controller
             ], 422);
         }
     }
+
+    /**
+     * Statistik global platform & daftar akun untuk Dashboard Administrator.
+     */
+    public function overview(\Illuminate\Http\Request $request)
+    {
+        if ((int) $request->user()->role_id !== 1) {
+            return response()->json(['message' => 'Akses khusus Administrator.'], 403);
+        }
+
+        // Kedaluwarsakan pendaftaran pending > 2 jam sebelum menghitung statistik
+        \Illuminate\Support\Facades\DB::table('registrations')
+            ->whereIn('status', ['pending', 'pending_payment'])
+            ->where('created_at', '<=', now()->subHours(2))
+            ->update([
+                'status' => 'expired',
+                'cancelled_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+        $totalRevenue = (int) \Illuminate\Support\Facades\DB::table('registrations')
+            ->join('events', 'registrations.event_id', '=', 'events.event_id')
+            ->whereIn('registrations.status', ['approved', 'paid'])
+            ->sum(\Illuminate\Support\Facades\DB::raw('registrations.quantity * events.price'));
+
+        $stats = [
+            'total_users' => \Illuminate\Support\Facades\DB::table('users')->where('role_id', 3)->count(),
+            'total_organizers' => \Illuminate\Support\Facades\DB::table('users')->where('role_id', 2)->count(),
+            'total_events' => \Illuminate\Support\Facades\DB::table('events')->count(),
+            'events_by_status' => \Illuminate\Support\Facades\DB::table('events')
+                ->select('status', \Illuminate\Support\Facades\DB::raw('count(*) as total'))
+                ->groupBy('status')
+                ->pluck('total', 'status'),
+            'total_tickets_sold' => (int) \Illuminate\Support\Facades\DB::table('registrations')
+                ->whereIn('status', ['approved', 'paid'])
+                ->sum('quantity'),
+            'total_platform_revenue' => $totalRevenue,
+        ];
+
+        $accounts = \Illuminate\Support\Facades\DB::table('users')
+            ->select(
+                'users.user_id',
+                'users.name',
+                'users.email',
+                'users.role_id',
+                'users.created_at',
+                \Illuminate\Support\Facades\DB::raw('(SELECT COUNT(*) FROM events WHERE events.organizer_id = users.user_id) as events_count'),
+                \Illuminate\Support\Facades\DB::raw('(SELECT COUNT(*) FROM registrations WHERE registrations.user_id = users.user_id) as registrations_count')
+            )
+            ->orderByDesc('users.created_at')
+            ->get();
+
+        return response()->json([
+            'stats' => $stats,
+            'accounts' => $accounts,
+        ]);
+    }
 }

@@ -12,7 +12,6 @@ use App\Http\Controllers\AttendanceController;
 use App\Http\Controllers\EventCheckerController;
 use App\Http\Controllers\PaymentController;
 use App\Http\Controllers\AiController;
-use App\Http\Controllers\AdminController;
 
 // 1. Endpoint Publik (Tanpa Login)
 Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:10,1');
@@ -63,7 +62,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/tickets', [TicketController::class, 'index']);
     Route::get('/tickets/{ticket}', [TicketController::class, 'show']);
 
-    // Khusus Participant (pendaftaran / pembelian tiket)
+    // Khusus Participant
     Route::middleware('role:participant')->group(function () {
         Route::post('/registrations', [RegistrationController::class, 'store']);
     });
@@ -91,9 +90,9 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/attendances', [AttendanceController::class, 'store']);
     });
 
-    // Khusus Admin
+    // Khusus Admin (menggunakan UserController yang sudah ada)
     Route::middleware('role:admin')->group(function () {
-        Route::get('/admin/overview', [AdminController::class, 'overview']);
+        Route::get('/admin/overview', [UserController::class, 'overview']);
         Route::apiResource('users', UserController::class);
         Route::apiResource('categories', CategoryController::class)->except(['index', 'show']);
     });

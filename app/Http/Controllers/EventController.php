@@ -503,23 +503,26 @@ class EventController extends Controller
     public function reports(Request $request)
     {
         self::expireOverdueRegistrations();
-        $user = $request->user();
+        $user =$request->user();
 
         $query = Event::with(['category'])
-            ->withCount($this->activeRegistrationsCountConstraint()) // Jumlah transaksi / akun
-            ->withSum($this->activeRegistrationsCountConstraint(), 'quantity') // Total tiket terjual
+            ->withCount($this->activeRegistrationsCountConstraint())
+            ->withSum($this->activeRegistrationsCountConstraint(), 'quantity')
             ->withSum([
-                'registrations as total_revenue' => function ($q) {
-                    $q->whereIn('status', ['approved', 'paid']);
+                'registrations as paid_tickets_sum' => function ($q) {$q->whereIn('status', ['approved', 'paid']);
                 },
-            ], 'total_price') // Sesuaikan dengan nama kolom total bayar di tabel registrations kamu
+            ], 'quantity')
             ->whereIn('status', ['published', 'ongoing', 'completed', 'cancelled'])
             ->orderByDesc('event_datetime');
 
         if ((int) $user->role_id === 2) {
-            $query->where('organizer_id', $user->user_id);
+            $query->where('organizer_id',$user->user_id);
         }
 
-        return response()->json($query->get());
+        $events =$query->get()->map(function ($ev) {$ev->total_revenue = (int) ($ev->paid_tickets_sum ?? 0) * (int) ($ev->price ?? 0);
+            return $ev;
+        });
+
+        return response()->json($events);
     }
 }
