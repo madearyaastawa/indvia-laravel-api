@@ -5,87 +5,186 @@ namespace App\Http\Controllers;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Validation\Rule;
 use Illuminate\Validation\ValidationException;
 
 class AuthController extends Controller
 {
+    /**
+     * Verifikasi token Google reCAPTCHA v2.
+     */
+    private function verifyRecaptcha(string $token): void
+    {
+        $secret = config('services.recaptcha.secret_key') ?: env('RECAPTCHA_SECRET_KEY');
+
+        if (empty($secret)) {
+            return;
+        }
+
+        $response = Http::asForm()->post('https://www.google.com/recaptcha/api/siteverify', [
+            'secret' => $secret,
+            'response' => $token,
+        ]);
+
+        if (!$response->successful() || !($response->json('success') === true)) {
+            throw ValidationException::withMessages([
+                'captcha_token' => ['Verifikasi reCAPTCHA gagal. Silakan centang ulang kotak keamanan.'],
+            ]);
+        }
+    }
+
+    /**
+     * Registrasi akun baru (Participant / Organizer).
+     */
     public function register(Request $request)
     {
         $validated = $request->validate([
             'name' => 'required|string|max:100',
-            'email' => 'required|string|email|max:100|unique:users,email',
-            'password' => 'required|string|min:8|max:100',
+            'email' => 'required|email|max:150|unique:users,email',
+            'password' => 'required|string|min:8|confirmed',
             'role_id' => 'nullable|integer|in:2,3',
+            'captcha_token' => 'nullable|string',
         ]);
+
+        if (!empty($validated['captcha_token'])) {
+            $this->verifyRecaptcha($validated['captcha_token']);
+        }
 
         $user = User::create([
-            'name' => trim($validated['name']),
-            'email' => strtolower(trim($validated['email'])),
+            'name' => $validated['name'],
+            'email' => $validated['email'],
             'password' => Hash::make($validated['password']),
-            'role_id' => $validated['role_id'] ?? 3,
+            'role_id' => $validated['role_id'] ?? 3, // Default: Participant
         ]);
 
-        return response()->json([
-            'message' => 'Register success',
-            'user' => $user->load('role'),
-        ], 201);
-    }
-
-    public function login(Request $request)
-    {
-        $request->validate([
-            'email' => 'required|string|email',
-            'password' => 'required|string|max:100',
-        ]);
-
-        $user = User::with('role')->where('email', $request->email)->first();
-
-        if (!$user || !Hash::check($request->password, $user->password)) {
-            throw ValidationException::withMessages([
-                'email' => ['Invalid credentials.'],
-            ]);
+        if (method_exists($user, 'role')) {
+            $user->load('role');
         }
 
         $token = $user->createToken('auth_token')->plainTextToken;
 
         return response()->json([
-            'message' => 'Login success',
+            'message' => 'Registrasi berhasil.',
             'token' => $token,
-            'token_type' => 'Bearer',
+            'user' => $user,
+        ], 201);
+    }
+
+    /**
+     * Login dan terbitkan token Sanctum.
+     */
+    public function login(Request $request)
+    {
+        $validated = $request->validate([
+            'email' => 'required|email',
+            'password' => 'required|string',
+            'captcha_token' => 'required|string',
+        ]);
+
+        $this->verifyRecaptcha($validated['captcha_token']);
+
+        $user = User::where('email', $validated['email'])->first();
+
+        if (!$user || !Hash::check($validated['password'], $user->password)) {
+            throw ValidationException::withMessages([
+                'email' => ['Email atau password yang Anda masukkan salah.'],
+            ]);
+        }
+
+        if (method_exists($user, 'role')) {
+            $user->load('role');
+        }
+
+        $token = $user->createToken('auth_token')->plainTextToken;
+
+        return response()->json([
+            'message' => 'Login berhasil.',
+            'token' => $token,
             'user' => $user,
         ]);
     }
 
+    /**
+     * Logout & hapus token aktif saat ini.
+     */
     public function logout(Request $request)
     {
-        $request->user()->currentAccessToken()->delete();
-        return response()->json(['message' => 'Logout success']);
+        $request->user()?->currentAccessToken()?->delete();
+
+        return response()->json([
+            'message' => 'Logout berhasil.',
+        ]);
     }
 
+    /**
+     * Ambil data profil akun yang sedang login.
+     */
     public function profile(Request $request)
     {
-        return response()->json($request->user()->load('role'));
+        $user = $request->user();
+
+        if ($user && method_exists($user, 'role')) {
+            $user->load('role');
+        }
+
+        return response()->json($user);
     }
 
+    /**
+     * Perbarui nama dan email akun yang sedang login.
+     */
     public function updateProfile(Request $request)
     {
         $user = $request->user();
 
         $validated = $request->validate([
             'name' => 'required|string|max:100',
-            'password' => 'nullable|string|min:8|max:100|confirmed',
+            'email' => [
+                'required',
+                'email',
+                'max:150',
+                Rule::unique('users', 'email')->ignore($user->user_id, 'user_id'),
+            ],
         ]);
 
-        $data = ['name' => trim($validated['name'])];
-        if (!empty($validated['password'])) {
-            $data['password'] = Hash::make($validated['password']);
-        }
+        $user->update($validated);
 
-        $user->update($data);
+        $freshUser = $user->fresh();
+        if (method_exists($freshUser, 'role')) {
+            $freshUser->load('role');
+        }
 
         return response()->json([
             'message' => 'Profil berhasil diperbarui.',
-            'user' => $user->fresh('role'),
+            'user' => $freshUser,
+        ]);
+    }
+
+    /**
+     * Ubah password akun yang sedang login.
+     */
+    public function updatePassword(Request $request)
+    {
+        $user = $request->user();
+
+        $request->validate([
+            'current_password' => 'required|string',
+            'password' => 'required|string|min:8|confirmed',
+        ]);
+
+        if (!Hash::check($request->current_password, $user->password)) {
+            return response()->json([
+                'message' => 'Password saat ini tidak sesuai.',
+            ], 422);
+        }
+
+        $user->update([
+            'password' => Hash::make($request->password),
+        ]);
+
+        return response()->json([
+            'message' => 'Password berhasil diubah.',
         ]);
     }
 }

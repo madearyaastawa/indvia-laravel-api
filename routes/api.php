@@ -23,11 +23,12 @@ Route::get('/categories', [CategoryController::class, 'index']);
 Route::get('/categories/{category}', [CategoryController::class, 'show']);
 Route::post('/ai/chat', [AiController::class, 'chat'])->middleware('throttle:20,1');
 
-// Penyaji file gambar publik (anti-404 di container Dockhosting)
+// Penyaji file publik dari storage (anti-404 di container Dockhosting)
 Route::get('/storage/{path}', function (string $path) {
     if (!Storage::disk('public')->exists($path)) {
         abort(404);
     }
+
     return Storage::disk('public')->response($path);
 })->where('path', '.*');
 
@@ -39,11 +40,16 @@ Route::middleware('auth:sanctum')->group(function () {
     // Akses seluruh role yang sedang login
     Route::post('/logout', [AuthController::class, 'logout']);
     Route::get('/profile', [AuthController::class, 'profile']);
+    Route::put('/profile', [AuthController::class, 'updateProfile']);
+    Route::patch('/profile', [AuthController::class, 'updateProfile']);
+    Route::put('/profile/password', [AuthController::class, 'updatePassword']);
+
+    // Alias rute profil lama agar tetap kompatibel
     Route::put('/user/profile', [AuthController::class, 'updateProfile']);
     Route::patch('/user/profile', [AuthController::class, 'updateProfile']);
     Route::put('/user/password', [AuthController::class, 'updatePassword']);
 
-    // Sinkronisasi status pembayaran Midtrans
+    // Sinkronisasi status pembayaran
     Route::post('/payments/{orderId}/sync', [PaymentController::class, 'syncStatus']);
 
     // Registrasi & Tiket milik user
