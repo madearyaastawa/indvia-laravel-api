@@ -85,7 +85,7 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::middleware('role:checker,organizer,admin')->group(function () {
         Route::get('/checker/events', [EventCheckerController::class, 'myEvents']);
         Route::get('/checker/events/{identifier}/stats', [EventCheckerController::class, 'eventStats']);
-        Route::post('/checker/scan', [RegistrationController::class, 'checkIn']);
+        Route::post('/checker/scan', [AttendanceController::class, 'store']);
         Route::get('/attendances', [AttendanceController::class, 'index']);
         Route::post('/attendances', [AttendanceController::class, 'store']);
     });

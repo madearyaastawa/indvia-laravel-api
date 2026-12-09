@@ -8,6 +8,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -113,7 +114,6 @@ class EventController extends Controller
             }
 
             foreach ($intervals as $prev) {
-                // Overlap terjadi jika startA < endB && endA > startB
                 if ($start->lt($prev['end']) && $end->gt($prev['start'])) {
                     throw ValidationException::withMessages([
                         "presales.{$index}.starts_at" => ["Jadwal {$tierName} bertabrakan dengan sesi {$prev['name']}."],
@@ -131,6 +131,7 @@ class EventController extends Controller
 
     public function index(Request $request)
     {
+        self::expireOverdueRegistrations();
         $user = $request->user('sanctum');
 
         $query = Event::with(['organizer', 'category', 'presales'])
@@ -240,19 +241,7 @@ class EventController extends Controller
     {
         self::expireOverdueRegistrations();
 
-        $relations = ['category', 'organizer'];
-        if (method_exists(Event::class, 'presales')) {
-            $relations[] = 'presales';
-        }
-        if (method_exists(Event::class, 'tickets')) {
-            $relations[] = 'tickets';
-        }
-
-        $query = Event::with($relations);
-
-        $item = ctype_digit($event)
-            ? $query->where('event_id', (int) $event)->first()
-            : $query->where('slug', $event)->first();
+        $item = $this->findEventByIdOrSlug($event);
 
         if (!$item) {
             return response()->json([
@@ -260,14 +249,12 @@ class EventController extends Controller
             ], 404);
         }
 
-        // Cek user login secara opsional (karena route /events/{event} bersifat publik)
-        $user = auth('sanctum')->user();
+        $user = $request->user('sanctum');
         $isOwnerOrAdmin = $user && (
             (int) $user->role_id === 1 ||
             (int) $user->user_id === (int) $item->organizer_id
         );
 
-        // Acara berstatus draft hanya boleh dilihat oleh Organizer pemilik atau Admin
         if (strtolower((string) $item->status) === 'draft' && !$isOwnerOrAdmin) {
             return response()->json([
                 'message' => 'Acara belum dipublikasikan.',
@@ -275,17 +262,10 @@ class EventController extends Controller
         }
 
         $activeStatuses = ['pending', 'pending_payment', 'approved', 'paid'];
+        $bookedTickets = (int) ($item->registrations_sum_quantity ?? 0);
 
-        $bookedTickets = (int) DB::table('registrations')
-            ->where('event_id', $item->event_id)
-            ->whereIn('status', $activeStatuses)
-            ->sum('quantity');
-
-        $item->registrations_sum_quantity = $bookedTickets;
-        $item->tickets_sold = $bookedTickets;
         $item->remaining_quota = max(0, (int) $item->quota - $bookedTickets);
 
-        // Hitung kuota tiket yang sudah dipesan participant yang sedang login (maksimal 5)
         if ($user) {
             $userBooked = (int) DB::table('registrations')
                 ->where('event_id', $item->event_id)
@@ -338,49 +318,6 @@ class EventController extends Controller
             'presales.*.quota' => 'nullable|integer|min:1',
         ]);
 
-        // Pastikan kuota baru tidak lebih kecil dari tiket yang sudah terjual
-        $soldTickets = $event->tickets_sold;
-        if ((int) $request->quota < $soldTickets) {
-            return response()->json([
-                'message' => "Kuota tidak dapat dikurangi menjadi {$request->quota} karena sudah ada {$soldTickets} tiket yang dipesan/terjual.",
-            ], 422);
-        }
-
-        if ($this->isMusicCategory((int) $request->category_id) && is_array($request->presales)) {
-            $this->validatePresalesBusinessRules(
-                $request->presales,
-                $request->event_datetime,
-                (int) $request->quota
-            );
-        }
-
-        $oldImages = is_array($event->images) ? $event->images : [];
-        $keptImages = $oldImages;
-
-        if ($request->has('existing_images') || $request->boolean('sync_images')) {
-            $requestedKeep = $request->input('existing_images', []);
-            $keptImages = array_values(array_intersect($oldImages, is_array($requestedKeep) ? $requestedKeep : []));
-        } elseif ($request->boolean('remove_poster') && !$request->hasFile('poster') && !$request->hasFile('images')) {
-            $keptImages = [];
-        } elseif ($request->hasFile('poster')) {
-            $keptImages = [];
-        }
-
-        $newImages = [];
-        if ($request->hasFile('images')) {
-            foreach ($request->file('images') as $file) {
-                $newImages[] = $file->store('posters', 'public');
-            }
-        } elseif ($request->hasFile('poster')) {
-            $newImages[] = $request->file('poster')->store('posters', 'public');
-        }
-
-        $finalImages = array_values(array_merge($keptImages, $newImages));
-
-        $slug = $event->title !== $request->title
-            ? $this->generateUniqueSlug($request->title, $event->event_id)
-            : $event->slug;
-
         self::expireOverdueRegistrations($event->event_id);
 
         $currentStatus = strtolower($event->status);
@@ -390,15 +327,19 @@ class EventController extends Controller
             ], 422);
         }
 
-        // Hitung total tiket aktif terjual (SUM quantity)
         $soldTickets = (int) $event->registrations()
             ->whereIn('status', ['pending', 'pending_payment', 'approved', 'paid'])
             ->sum('quantity');
 
+        if ((int) $request->quota < $soldTickets) {
+            return response()->json([
+                'message' => "Kuota tidak dapat dikurangi menjadi {$request->quota} karena sudah ada {$soldTickets} tiket yang dipesan/terjual.",
+            ], 422);
+        }
+
         $newStatus = strtolower($request->input('status', $currentStatus));
         $this->validateStatusTransition($currentStatus, $newStatus, $soldTickets);
 
-        // Kunci kategori & jadwal jika sudah ada tiket terjual
         if ($soldTickets > 0) {
             if ((int) $request->category_id !== (int) $event->category_id) {
                 return response()->json([
@@ -408,37 +349,65 @@ class EventController extends Controller
 
             $oldDatetime = Carbon::parse($event->event_datetime)->format('Y-m-d H:i:s');
             $newDatetime = Carbon::parse($request->event_datetime)->format('Y-m-d H:i:s');
-            if ($oldDatetime !== $newDatetime) {
+            if ($oldDatetime !==$newDatetime) {
                 return response()->json([
                     'message' => 'Jadwal acara tidak dapat diubah karena sudah ada tiket yang dipesan/terjual.',
                 ], 422);
             }
         }
 
+        if ($this->isMusicCategory((int)$request->category_id) && is_array($request->presales)) {$this->validatePresalesBusinessRules(
+                $request->presales,$request->event_datetime,
+                (int) $request->quota
+            );
+        }
+
+        $oldImages = is_array($event->images) ?$event->images : [];
+        $keptImages =$oldImages;
+
+        if ($request->has('existing_images') ||$request->boolean('sync_images')) {
+            $requestedKeep =$request->input('existing_images', []);
+            $keptImages = array_values(array_intersect($oldImages, is_array($requestedKeep) ?$requestedKeep : []));
+        } elseif ($request->boolean('remove_poster') && !$request->hasFile('poster') && !$request->hasFile('images')) {$keptImages = [];
+        } elseif ($request->hasFile('poster')) {$keptImages = [];
+        }
+
+        $newImages = [];
+        if ($request->hasFile('images')) {
+            foreach ($request->file('images') as$file) {
+                $newImages[] =$file->store('posters', 'public');
+            }
+        } elseif ($request->hasFile('poster')) {
+            $newImages[] =$request->file('poster')->store('posters', 'public');
+        }
+
+        $finalImages = array_values(array_merge($keptImages,$newImages));
+
+        $slug = $event->title !==$request->title
+            ? $this->generateUniqueSlug($request->title,$event->event_id)
+            : $event->slug;
+
         try {
-            DB::transaction(function () use ($request, $event, $slug, $finalImages) {
-                $event->update([
+            DB::transaction(function () use ($request, $event,$slug, $finalImages) {$event->update([
                     'category_id' => $request->category_id,
                     'title' => $request->title,
                     'slug' => $slug,
-                    'description' => $request->has('description') ? $request->description : $event->description,
-                    'price' => $request->has('price') ? $request->input('price', 0) : $event->price,
-                    'images' => !empty($finalImages) ? $finalImages : null,
+                    'description' => $request->has('description') ? $request->description :$event->description,
+                    'price' => $request->has('price') ? $request->input('price', 0) :$event->price,
+                    'images' => !empty($finalImages) ?$finalImages : null,
                     'event_datetime' => $request->event_datetime,
                     'quota' => $request->quota,
                     'status' => $request->status ?? $event->status,
                 ]);
 
-                if ($this->isMusicCategory((int) $request->category_id)) {
-                    if ($request->has('presales') || $request->boolean('sync_presales')) {
-                        $event->presales()->delete();
-                        foreach ($request->input('presales', []) as $tier) {
-                            $event->presales()->create([
+                if ($this->isMusicCategory((int)$request->category_id)) {
+                    if ($request->has('presales') || $request->boolean('sync_presales')) {$event->presales()->delete();
+                        foreach ($request->input('presales', []) as $tier) {$event->presales()->create([
                                 'name' => $tier['name'],
                                 'price' => (int) $tier['price'],
                                 'starts_at' => $tier['starts_at'],
                                 'ends_at' => $tier['ends_at'],
-                                'quota' => !empty($tier['quota']) ? (int) $tier['quota'] : null,
+                                'quota' => !empty($tier['quota']) ? (int)$tier['quota'] : null,
                             ]);
                         }
                     }
@@ -447,9 +416,8 @@ class EventController extends Controller
                 }
             });
 
-            // Hapus file gambar lama hanya setelah transaksi database sukses
-            $removedImages = array_diff($oldImages, $keptImages);
-            foreach ($removedImages as $path) {
+            $removedImages = array_diff($oldImages,$keptImages);
+            foreach ($removedImages as$path) {
                 if ($path && Storage::disk('public')->exists($path)) {
                     Storage::disk('public')->delete($path);
                 }
@@ -457,7 +425,7 @@ class EventController extends Controller
 
             return response()->json($event->fresh(['organizer', 'category', 'presales']));
         } catch (\Throwable $e) {
-            foreach ($newImages as $path) {
+            foreach ($newImages as$path) {
                 if ($path && Storage::disk('public')->exists($path)) {
                     Storage::disk('public')->delete($path);
                 }
@@ -466,26 +434,26 @@ class EventController extends Controller
         }
     }
 
-    public function destroy(Request $request, string $id)
+    public function destroy(Request $request, string$id)
     {
         $event = $this->findEventByIdOrSlug($id);
         if (!$event) {
             return response()->json(['message' => 'Event not found'], 404);
         }
 
-        $user = $request->user();
-        if ((int) $user->role_id !== 1 && (int) $event->organizer_id !== (int) $user->user_id) {
+        $user =$request->user();
+        if ((int) $user->role_id !== 1 && (int) $event->organizer_id !== (int)$user->user_id) {
             return response()->json([
                 'message' => 'Akses ditolak. Anda hanya dapat menghapus acara milik Anda sendiri.',
             ], 403);
         }
 
-        $imagesToDelete = is_array($event->images) ? $event->images : [];
+        $imagesToDelete = is_array($event->images) ?$event->images : [];
 
         try {
             $event->delete();
 
-            foreach ($imagesToDelete as $path) {
+            foreach ($imagesToDelete as$path) {
                 if ($path && Storage::disk('public')->exists($path)) {
                     Storage::disk('public')->delete($path);
                 }
@@ -501,20 +469,25 @@ class EventController extends Controller
 
     public static function expireOverdueRegistrations(?int $eventId = null): void
     {
+        $updatePayload = [
+            'status' => 'expired',
+            'updated_at' => now(),
+        ];
+
+        if (Schema::hasColumn('registrations', 'cancelled_at')) {
+            $updatePayload['cancelled_at'] = now();
+        }
+
         DB::table('registrations')
-            ->when($eventId, fn ($q) => $q->where('event_id', $eventId))
+            ->when($eventId, fn ($q) => $q->where('event_id',$eventId))
             ->whereIn('status', ['pending', 'pending_payment'])
             ->where('created_at', '<=', now()->subHours(2))
-            ->update([
-                'status' => 'expired',
-                'cancelled_at' => now(),
-                'updated_at' => now(),
-            ]);
+            ->update($updatePayload);
     }
 
-    private function validateStatusTransition(string $currentStatus, string $newStatus, int $soldTickets): void
+    private function validateStatusTransition(string $currentStatus, string $newStatus, int$soldTickets): void
     {
-        if ($currentStatus === $newStatus) {
+        if ($currentStatus ===$newStatus) {
             return;
         }
 
@@ -528,8 +501,8 @@ class EventController extends Controller
 
         $allowed = $allowedTransitions[$currentStatus] ?? [];
 
-        if (!in_array($newStatus, $allowed, true)) {
-            if ($currentStatus === 'published' && $newStatus === 'draft' && $soldTickets > 0) {
+        if (!in_array($newStatus,$allowed, true)) {
+            if ($currentStatus === 'published' && $newStatus === 'draft' &&$soldTickets > 0) {
                 throw ValidationException::withMessages([
                     'status' => ['Acara tidak dapat dikembalikan ke Draft karena sudah memiliki pendaftar.'],
                 ]);
@@ -560,7 +533,22 @@ class EventController extends Controller
             $query->where('organizer_id',$user->user_id);
         }
 
-        $events =$query->get()->map(function ($ev) {$ev->total_revenue = (int) ($ev->paid_tickets_sum ?? 0) * (int) ($ev->price ?? 0);
+        $hasTransactionsTable = Schema::hasTable('transactions');
+
+        $events =$query->get()->map(function ($ev) use ($hasTransactionsTable) {
+            if ($hasTransactionsTable) {$txRevenue = (int) DB::table('transactions')
+                    ->join('registrations', 'transactions.registration_id', '=', 'registrations.registration_id')
+                    ->where('registrations.event_id', $ev->event_id)
+                    ->whereIn('registrations.status', ['approved', 'paid'])
+                    ->sum('transactions.amount');
+
+                $ev->total_revenue =$txRevenue > 0
+                    ? $txRevenue
+                    : (int) ($ev->paid_tickets_sum ?? 0) * (int) ($ev->price ?? 0);
+            } else {
+                $ev->total_revenue = (int) ($ev->paid_tickets_sum ?? 0) * (int) ($ev->price ?? 0);
+            }
+
             return $ev;
         });
 

@@ -4,10 +4,11 @@ namespace App\Http\Controllers;
 
 use App\Models\Event;
 use App\Models\Registration;
+use App\Models\Transaction;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class RegistrationController extends Controller
@@ -16,90 +17,87 @@ class RegistrationController extends Controller
     private const PAID_STATUSES = ['approved', 'paid'];
     private const MAX_TICKETS_PER_USER = 5;
 
-    /**
-     * Ubah otomatis pendaftaran pending > 2 jam menjadi expired agar kuota kembali terbuka.
-     */
-    private function expireOverdueRegistrations(?int $eventId = null): void
+    private function registrationRelations(): array
     {
-        DB::table('registrations')
-            ->when($eventId, fn ($q) => $q->where('event_id', $eventId))
-            ->whereIn('status', ['pending', 'pending_payment'])
-            ->where('created_at', '<=', now()->subHours(2))
-            ->update([
-                'status' => 'expired',
-                'cancelled_at' => now(),
-                'updated_at' => now(),
-            ]);
-    }
-
-    /**
-     * Hitung harga tiket satuan saat ini (mendukung sesi presale aktif pada kategori Musik).
-     */
-    private function resolveCurrentTicketPrice(Event $event, int $qtyRequested): array
-    {
-        $now = Carbon::now();
-        $activeTier = $event->presales()
-            ->where('starts_at', '<=', $now)
-            ->where('ends_at', '>=', $now)
-            ->orderBy('starts_at')
-            ->first();
-
-        if ($activeTier) {
-            if ($activeTier->quota !== null) {
-                $tierSold = (int) DB::table('registrations')
-                    ->where('event_id', $event->event_id)
-                    ->where('presale_id', $activeTier->presale_id ?? $activeTier->id)
-                    ->whereIn('status', self::ACTIVE_STATUSES)
-                    ->sum('quantity');
-
-                if (($tierSold + $qtyRequested) > (int) $activeTier->quota) {
-                    return [
-                        'unit_price' => (int) $event->price,
-                        'presale_id' => null,
-                        'tier_name' => 'Reguler / OTS',
-                    ];
-                }
-            }
-
-            return [
-                'unit_price' => (int) $activeTier->price,
-                'presale_id' => $activeTier->presale_id ?? $activeTier->id,
-                'tier_name' => $activeTier->name,
-            ];
+        $relations = ['event.category', 'event.organizer', 'user'];
+        if (method_exists(Registration::class, 'tickets')) {
+            $relations[] = 'tickets';
         }
-
-        return [
-            'unit_price' => (int) $event->price,
-            'presale_id' => null,
-            'tier_name' => 'Reguler',
-        ];
+        if (method_exists(Registration::class, 'ticket')) {
+            $relations[] = 'ticket';
+        }
+        if (method_exists(Registration::class, 'transaction')) {
+            $relations[] = 'transaction';
+        }
+        return $relations;
     }
 
-    /**
-     * Daftar tiket / riwayat pendaftaran milik user yang sedang login.
-     */
-    public function myTickets(Request $request)
+    private function enrichRegistration(Registration $reg): Registration
     {
-        $this->expireOverdueRegistrations();
+        $unitPrice = (int) ($reg->event->price ?? 0);
+        $txAmount = isset($reg->transaction) ? (int) ($reg->transaction->amount ?? 0) : 0;
+
+        $reg->total_price = $txAmount > 0 ? $txAmount : ((int) $reg->quantity * $unitPrice);
+        $reg->ticket_code = $reg->tickets?->first()?->ticket_code
+            ?? $reg->ticket?->ticket_code
+            ?? ('REG-' . $reg->registration_id);
+        $reg->expires_at = in_array($reg->status, ['pending', 'pending_payment'], true)
+            ? Carbon::parse($reg->created_at)->addHours(2)->toIso8601String()
+            : null;
+
+        return $reg;
+    }
+
+    public function index(Request $request)
+    {
+        EventController::expireOverdueRegistrations();
         $user = $request->user();
 
-        $registrations = Registration::with(['event.category', 'event.organizer'])
+        $query = Registration::with($this->registrationRelations())
+            ->orderByDesc('created_at');
+
+        if ((int) $user->role_id === 3) {
+            $query->where('user_id', $user->user_id);
+        } elseif ((int) $user->role_id === 2) {
+            $query->whereHas('event', fn ($q) => $q->where('organizer_id', $user->user_id));
+        }
+
+        $items = $query->get()->map(fn ($reg) => $this->enrichRegistration($reg));
+        return response()->json($items);
+    }
+
+    public function show(Request $request, string $id)
+    {
+        EventController::expireOverdueRegistrations();
+        $reg = Registration::with($this->registrationRelations())
+            ->where('registration_id', (int) $id)
+            ->firstOrFail();
+
+        $user = $request->user();
+        if ((int) $user->role_id === 3 && (int) $reg->user_id !== (int) $user->user_id) {
+            return response()->json(['message' => 'Akses ditolak.'], 403);
+        }
+        if ((int) $user->role_id === 2 && (int) $reg->event?->organizer_id !== (int) $user->user_id) {
+            return response()->json(['message' => 'Akses ditolak.'], 403);
+        }
+
+        return response()->json($this->enrichRegistration($reg));
+    }
+
+    public function myTickets(Request $request)
+    {
+        EventController::expireOverdueRegistrations();
+        $user = $request->user();
+
+        $registrations = Registration::with($this->registrationRelations())
             ->where('user_id', $user->user_id)
             ->orderByDesc('created_at')
             ->get()
-            ->map(function ($reg) {
-                $reg->expires_at = in_array($reg->status, ['pending', 'pending_payment'], true)
-                    ? Carbon::parse($reg->created_at)->addHours(2)->toIso8601String()
-                    : null;
-                return $reg;
-            });
+            ->map(fn ($reg) => $this->enrichRegistration($reg));
 
         return response()->json($registrations);
     }
 
-    /**
-     * Daftar pendaftar & ringkasan tiket per acara untuk Organizer / Admin.
-     */
     public function eventParticipants(Request $request, string $eventId)
     {
         $event = ctype_digit($eventId)
@@ -115,12 +113,21 @@ class RegistrationController extends Controller
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
 
-        $this->expireOverdueRegistrations($event->event_id);
+        EventController::expireOverdueRegistrations($event->event_id);
 
-        $participants = Registration::with(['user:user_id,name,email'])
+        $relations = ['user:user_id,name,email'];
+        if (method_exists(Registration::class, 'tickets')) {
+            $relations[] = 'tickets.attendance';
+        }
+        if (method_exists(Registration::class, 'transaction')) {
+            $relations[] = 'transaction';
+        }
+
+        $participants = Registration::with($relations)
             ->where('event_id', $event->event_id)
             ->orderByDesc('created_at')
-            ->get();
+            ->get()
+            ->map(fn ($reg) => $this->enrichRegistration($reg));
 
         $activeRegs = $participants->whereIn('status', self::ACTIVE_STATUSES);
         $paidRegs = $participants->whereIn('status', self::PAID_STATUSES);
@@ -139,40 +146,31 @@ class RegistrationController extends Controller
         ]);
     }
 
-    /**
-     * Pendaftaran / pembelian multi-tiket (maksimal 5 tiket aktif per akun per acara).
-     */
     public function store(Request $request)
     {
         $request->validate([
             'event_id' => 'required|exists:events,event_id',
-            'quantity' => 'required|integer|min:1|max:' . self::MAX_TICKETS_PER_USER,
-            'payment_proof' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:5120',
+            'quantity' => 'nullable|integer|min:1|max:' . self::MAX_TICKETS_PER_USER,
         ]);
 
         $user = $request->user();
-        $qtyRequested = (int) $request->quantity;
+        $qtyRequested = max(1, (int) $request->input('quantity', 1));
         $eventId = (int) $request->event_id;
 
-        $this->expireOverdueRegistrations($eventId);
-
-        $proofPath = null;
-        if ($request->hasFile('payment_proof')) {
-            $proofPath = $request->file('payment_proof')->store('payment-proofs', 'public');
-        }
+        EventController::expireOverdueRegistrations($eventId);
 
         try {
-            $registration = DB::transaction(function () use ($eventId, $user, $qtyRequested, $proofPath) {
+            $payload = DB::transaction(function () use ($eventId, $user, $qtyRequested) {
                 $event = Event::with('presales')
                     ->where('event_id', $eventId)
                     ->lockForUpdate()
                     ->firstOrFail();
 
-                if (!in_array(strtolower($event->status), ['published', 'ongoing'], true)) {
+                if (!in_array(strtolower((string) $event->status), ['published', 'ongoing'], true)) {
                     abort(422, 'Pendaftaran untuk acara ini tidak tersedia.');
                 }
 
-                // 1. Cek batas maksimal 5 tiket aktif per akun pada acara yang sama
+                // 1. Batas maksimal 5 tiket aktif per akun pada acara yang sama
                 $userActiveTickets = (int) DB::table('registrations')
                     ->where('event_id', $event->event_id)
                     ->where('user_id', $user->user_id)
@@ -198,96 +196,126 @@ class RegistrationController extends Controller
                     abort(422, "Kuota tidak mencukupi. Tersisa {$available} tiket.");
                 }
 
-                // 3. Hitung harga satuan & total
-                $pricing = $this->resolveCurrentTicketPrice($event, $qtyRequested);
-                $totalPrice = $pricing['unit_price'] * $qtyRequested;
-                $isFree = $totalPrice === 0;
+                // 3. Tentukan harga aktif (Presale Musik atau Reguler)
+                $now = Carbon::now();
+                $activePresale = $event->presales()
+                    ->where('starts_at', '<=', $now)
+                    ->where('ends_at', '>=', $now)
+                    ->orderBy('starts_at')
+                    ->first();
 
-                $status = $isFree
-                    ? 'paid'
-                    : ($proofPath ? 'pending' : 'pending_payment');
+                $unitPrice = $activePresale ? (int) $activePresale->price : (int) $event->price;
+                $presaleName = $activePresale?->name;
+                $totalAmount = $unitPrice * $qtyRequested;
+                $isFree = $totalAmount === 0;
 
-                return Registration::create([
+                $regData = [
                     'event_id' => $event->event_id,
                     'user_id' => $user->user_id,
-                    'presale_id' => $pricing['presale_id'],
-                    'ticket_code' => 'IND-' . strtoupper(Str::random(10)),
                     'quantity' => $qtyRequested,
-                    'total_price' => $totalPrice,
-                    'payment_proof' => $proofPath,
-                    'status' => $status,
-                    'verified_at' => $isFree ? now() : null,
+                    'status' => $isFree ? 'paid' : 'pending_payment',
+                ];
+
+                if ($isFree && Schema::hasColumn('registrations', 'verified_at')) {
+                    $regData['verified_at'] = now();
+                }
+
+                $registration = Registration::create($regData);
+
+                // Jika acara gratis, langsung terbitkan tiket QR
+                if ($isFree) {
+                    $tickets = PaymentController::issueTickets($registration);
+                    return [
+                        'registration' => $registration->fresh($this->registrationRelations()),
+                        'tickets' => $tickets,
+                        'transaction' => null,
+                        'snap_token' => null,
+                    ];
+                }
+
+                // Jika acara berbayar, buat transaksi Midtrans & minta Snap Token
+                $orderId = sprintf(
+                    'INDVIA-%d-%d-%s',
+                    $event->event_id,
+                    $registration->registration_id,
+                    strtoupper(Str::random(6))
+                );
+
+                $transaction = Transaction::create([
+                    'registration_id' => $registration->registration_id,
+                    'order_id' => $orderId,
+                    'amount' => $totalAmount,
+                    'presale_name' => $presaleName,
+                    'payment_status' => 'pending',
                 ]);
+
+                $snapToken = PaymentController::requestSnapToken($transaction, $registration);
+
+                return [
+                    'registration' => $registration->fresh($this->registrationRelations()),
+                    'tickets' => [],
+                    'transaction' => $transaction,
+                    'snap_token' => $snapToken,
+                ];
             });
 
+            $reg = $this->enrichRegistration($payload['registration']);
+
             return response()->json([
-                'message' => $registration->status === 'paid'
-                    ? 'Pendaftaran berhasil! E-Ticket Anda sudah aktif.'
-                    : 'Pendaftaran berhasil! Selesaikan pembayaran dalam 2 jam agar kuota tidak hangus.',
-                'expires_at' => in_array($registration->status, ['pending', 'pending_payment'], true)
-                    ? Carbon::parse($registration->created_at)->addHours(2)->toIso8601String()
-                    : null,
-                'data' => $registration->load(['event']),
+                'message' => $reg->status === 'paid'
+                    ? 'Pendaftaran berhasil! E-Ticket QR Anda sudah aktif.'
+                    : 'Pesanan berhasil dibuat! Selesaikan pembayaran dalam 2 jam agar kuota tidak hangus.',
+                'snap_token' => $payload['snap_token'],
+                'order_id' => $payload['transaction']?->order_id,
+                'transaction' => $payload['transaction'],
+                'tickets' => $payload['tickets'],
+                'expires_at' => $reg->expires_at,
+                'data' => $reg,
+                'registration' => $reg,
             ], 201);
         } catch (\Throwable $e) {
-            if ($proofPath && Storage::disk('public')->exists($proofPath)) {
-                Storage::disk('public')->delete($proofPath);
-            }
-
             if ($e->getCode() === 422 || method_exists($e, 'getStatusCode')) {
                 return response()->json(['message' => $e->getMessage()], 422);
             }
 
-            throw $e;
+            return response()->json([
+                'message' => $e->getMessage() ?: 'Gagal memproses pendaftaran.',
+            ], 422);
         }
     }
 
-    /**
-     * Peserta mengunggah atau memperbarui bukti pembayaran (dalam batas 2 jam).
-     */
-    public function uploadPaymentProof(Request $request, int $id)
+    public function update(Request $request, string $id)
     {
-        $request->validate([
-            'payment_proof' => 'required|image|mimes:jpeg,png,jpg,webp|max:5120',
-        ]);
-
-        $registration = Registration::where('registration_id', $id)->firstOrFail();
+        $registration = Registration::with('event')->where('registration_id', (int) $id)->firstOrFail();
         $user = $request->user();
 
-        if ((int) $registration->user_id !== (int) $user->user_id) {
+        if ((int) $user->role_id === 3 && (int) $registration->user_id !== (int) $user->user_id) {
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
 
-        $this->expireOverdueRegistrations($registration->event_id);
-        $registration->refresh();
-
-        if (!in_array($registration->status, ['pending', 'pending_payment'], true)) {
-            return response()->json([
-                'message' => "Bukti pembayaran tidak dapat diunggah karena status transaksi sudah '{$registration->status}'.",
-            ], 422);
-        }
-
-        $oldProof = $registration->payment_proof;
-        $newProof = $request->file('payment_proof')->store('payment-proofs', 'public');
-
-        $registration->update([
-            'payment_proof' => $newProof,
-            'status' => 'pending',
+        $validated = $request->validate([
+            'status' => 'required|in:pending,pending_payment,approved,paid,cancelled,rejected,expired',
         ]);
 
-        if ($oldProof && Storage::disk('public')->exists($oldProof)) {
-            Storage::disk('public')->delete($oldProof);
+        $newStatus = $validated['status'];
+        $updateData = ['status' => $newStatus];
+
+        if (in_array($newStatus, self::PAID_STATUSES, true) && Schema::hasColumn('registrations', 'verified_at')) {
+            $updateData['verified_at'] = $registration->verified_at ?? now();
+        }
+        if (in_array($newStatus, ['cancelled', 'rejected', 'expired'], true) && Schema::hasColumn('registrations', 'cancelled_at')) {
+            $updateData['cancelled_at'] = $registration->cancelled_at ?? now();
         }
 
-        return response()->json([
-            'message' => 'Bukti pembayaran berhasil diunggah dan menunggu verifikasi penyelenggara.',
-            'data' => $registration->fresh('event'),
-        ]);
+        $registration->update($updateData);
+
+        if (in_array($newStatus, self::PAID_STATUSES, true)) {
+            PaymentController::issueTickets($registration);
+        }
+
+        return response()->json($this->enrichRegistration($registration->fresh($this->registrationRelations())));
     }
 
-    /**
-     * Organizer / Admin memverifikasi (approve / reject) pembayaran peserta.
-     */
     public function verifyPayment(Request $request, int $id)
     {
         $request->validate([
@@ -301,7 +329,7 @@ class RegistrationController extends Controller
             return response()->json(['message' => 'Akses ditolak.'], 403);
         }
 
-        $this->expireOverdueRegistrations($registration->event_id);
+        EventController::expireOverdueRegistrations($registration->event_id);
         $registration->refresh();
 
         if (!in_array($registration->status, ['pending', 'pending_payment'], true)) {
@@ -311,31 +339,31 @@ class RegistrationController extends Controller
         }
 
         if ($request->action === 'approve') {
-            $registration->update([
-                'status' => 'paid',
-                'verified_at' => now(),
-            ]);
+            $updateData = ['status' => 'paid'];
+            if (Schema::hasColumn('registrations', 'verified_at')) {
+                $updateData['verified_at'] = now();
+            }
+            $registration->update($updateData);
+            PaymentController::issueTickets($registration);
 
             return response()->json([
-                'message' => 'Pembayaran disetujui. E-Ticket peserta telah aktif.',
-                'data' => $registration->fresh(['user', 'event']),
+                'message' => 'Pembayaran disetujui. E-Ticket QR peserta telah diterbitkan.',
+                'data' => $this->enrichRegistration($registration->fresh($this->registrationRelations())),
             ]);
         }
 
-        $registration->update([
-            'status' => 'rejected',
-            'cancelled_at' => now(),
-        ]);
+        $updateData = ['status' => 'rejected'];
+        if (Schema::hasColumn('registrations', 'cancelled_at')) {
+            $updateData['cancelled_at'] = now();
+        }
+        $registration->update($updateData);
 
         return response()->json([
             'message' => 'Pembayaran ditolak dan kuota tiket telah dikembalikan.',
-            'data' => $registration->fresh(['user', 'event']),
+            'data' => $this->enrichRegistration($registration->fresh($this->registrationRelations())),
         ]);
     }
 
-    /**
-     * Peserta membatalkan pesanan yang masih belum dibayar (pending / pending_payment).
-     */
     public function cancel(Request $request, int $id)
     {
         $registration = Registration::where('registration_id', $id)->firstOrFail();
@@ -351,72 +379,28 @@ class RegistrationController extends Controller
             ], 422);
         }
 
-        $registration->update([
-            'status' => 'cancelled',
-            'cancelled_at' => now(),
-        ]);
+        $updateData = ['status' => 'cancelled'];
+        if (Schema::hasColumn('registrations', 'cancelled_at')) {
+            $updateData['cancelled_at'] = now();
+        }
+        $registration->update($updateData);
 
         return response()->json([
             'message' => 'Pesanan berhasil dibatalkan dan kuota telah dilepaskan.',
-            'data' => $registration->fresh('event'),
+            'data' => $this->enrichRegistration($registration->fresh($this->registrationRelations())),
         ]);
     }
 
-    /**
-     * Pemindaian QR Code / Check-in oleh Checker / Organizer (khusus acara berstatus 'ongoing').
-     */
-    public function checkIn(Request $request)
+    public function destroy(Request $request, string $id)
     {
-        $request->validate([
-            'ticket_code' => 'required|string',
-            'event_id' => 'nullable|integer',
-        ]);
-
-        $registration = Registration::with(['event', 'user'])
-            ->where('ticket_code', trim($request->ticket_code))
-            ->first();
-
-        if (!$registration) {
-            return response()->json(['message' => 'Kode tiket tidak ditemukan.'], 404);
-        }
-
-        if ($request->filled('event_id') && (int) $registration->event_id !== (int) $request->event_id) {
-            return response()->json(['message' => 'Tiket ini bukan untuk acara yang sedang dipilih.'], 422);
-        }
-
+        $registration = Registration::with('event')->where('registration_id', (int) $id)->firstOrFail();
         $user = $request->user();
-        if ((int) $user->role_id !== 1 && (int) $registration->event->organizer_id !== (int) $user->user_id) {
-            return response()->json(['message' => 'Anda tidak memiliki akses check-in untuk acara ini.'], 403);
+
+        if ((int) $user->role_id !== 1 && (int) $registration->event?->organizer_id !== (int) $user->user_id) {
+            return response()->json(['message' => 'Akses ditolak.'], 403);
         }
 
-        // 1. Wajib status acara = ongoing
-        if (strtolower($registration->event->status) !== 'ongoing') {
-            return response()->json([
-                'message' => "Check-in ditolak. Status acara saat ini adalah '{$registration->event->status}' (hanya diizinkan saat 'ongoing').",
-            ], 422);
-        }
-
-        // 2. Wajib tiket berstatus lunas / disetujui
-        if (!in_array($registration->status, self::PAID_STATUSES, true)) {
-            return response()->json([
-                'message' => "Tiket tidak valid untuk masuk (status: {$registration->status}).",
-            ], 422);
-        }
-
-        // 3. Cegah pemakaian tiket ganda
-        if ($registration->checked_in_at !== null) {
-            return response()->json([
-                'message' => 'Tiket sudah pernah digunakan check-in pada ' . Carbon::parse($registration->checked_in_at)->format('d M Y H:i') . '.',
-            ], 422);
-        }
-
-        $registration->update([
-            'checked_in_at' => now(),
-        ]);
-
-        return response()->json([
-            'message' => "Check-in berhasil! ({$registration->quantity} tiket atas nama {$registration->user->name})",
-            'data' => $registration->fresh(['event', 'user']),
-        ]);
+        $registration->delete();
+        return response()->json(['message' => 'Data pendaftaran berhasil dihapus.']);
     }
 }

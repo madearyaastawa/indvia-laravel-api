@@ -4,10 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Models\Attendance;
 use App\Models\Event;
-use App\Models\Registration;
 use App\Models\Ticket;
 use Illuminate\Http\Request;
-use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Schema;
 
 class AttendanceController extends Controller
 {
@@ -35,14 +34,15 @@ class AttendanceController extends Controller
 
     public function store(Request $request)
     {
-        $roleName = strtolower($request->user()->role->role_name ?? '');
+        $user = $request->user();
+        $roleName = strtolower($user->role->role_name ?? '');
 
-    if ($roleName !== 'checker') {
-        return response()->json([
-            'message' => 'Akses ditolak. Hanya petugas Checker yang berwenang melakukan check-in peserta.',
-        ], 403);
-    }
-    
+        if ($roleName !== 'checker' && (int) $user->role_id !== 4) {
+            return response()->json([
+                'message' => 'Akses ditolak. Hanya petugas Checker yang berwenang melakukan check-in peserta.',
+            ], 403);
+        }
+
         $request->validate([
             'ticket_code' => 'required|string',
             'event_id' => 'nullable|integer|exists:events,event_id',
@@ -79,32 +79,21 @@ class AttendanceController extends Controller
             ], 422);
         }
 
-        $user = $request->user();
+        // Assignment check khusus petugas Checker
+        $isAssigned = Event::where('event_id', $event->event_id)
+            ->whereHas('checkers', fn ($q) => $q->where('users.user_id', $user->user_id))
+            ->exists();
 
-        // Ownership check Organizer
-        if ((int) $user->role_id === 2 && (int) $event->organizer_id !== (int) $user->user_id) {
+        if (!$isAssigned) {
             return response()->json([
-                'message' => 'Akses ditolak. Tiket ini bukan milik acara yang Anda kelola.',
+                'message' => 'Akses ditolak. Anda tidak ditugaskan sebagai checker untuk acara ini.',
             ], 403);
         }
 
-        // Assignment check Checker
-        if ((int) $user->role_id === 4) {
-            $isAssigned = Event::where('event_id', $event->event_id)
-                ->whereHas('checkers', fn ($q) => $q->where('users.user_id', $user->user_id))
-                ->exists();
-
-            if (!$isAssigned) {
-                return response()->json([
-                    'message' => 'Akses ditolak. Anda tidak ditugaskan sebagai checker untuk acara ini.',
-                ], 403);
-            }
-        }
-
-        // Tolak check-in jika acara masih draft atau sudah dibatalkan
-        if (in_array(strtolower((string) $event->status), ['draft', 'cancelled'], true)) {
+        // Wajib status acara = ongoing (aturan state machine linear)
+        if (strtolower((string) $event->status) !== 'ongoing') {
             return response()->json([
-                'message' => "Check-in tidak dapat dilakukan karena acara berstatus \"{$event->status}\".",
+                'message' => "Check-in ditolak. Status acara saat ini adalah \"{$event->status}\" (hanya diizinkan saat acara berstatus \"ongoing\").",
             ], 422);
         }
 
@@ -115,25 +104,7 @@ class AttendanceController extends Controller
             ], 422);
         }
 
-            // Tolak check-in jika acara masih draft, dibatalkan, atau sudah selesai
-        if (in_array(strtolower((string) $event->status), ['draft', 'cancelled', 'completed'], true)) {
-            return response()->json([
-                'message' => "Check-in tidak dapat dilakukan karena acara berstatus \"{$event->status}\".",
-            ], 422);
-        }
-
-        // Tolak check-in jika jadwal mulai acara belum tiba
-        if ($event->event_datetime) {
-            $eventStart = Carbon::parse($event->event_datetime);
-            // Opsional: jika ingin open-gate 1 jam sebelum acara, ganti menjadi $eventStart->copy()->subHour()
-            if (now()->lt($eventStart)) {
-                return response()->json([
-                    'message' => "Check-in belum dibuka. Acara baru dimulai pada {$eventStart->format('d M Y, H:i')}.",
-                ], 422);
-            }
-        }
-
-        // Cegah scan 2 kali
+        // Cegah pemindaian tiket ganda
         if ($ticket->attendance) {
             return response()->json([
                 'message' => "Tiket atas nama {$registration->user?->name} sudah pernah Check-in pada {$ticket->attendance->checked_in_at}.",
@@ -144,6 +115,11 @@ class AttendanceController extends Controller
             'ticket_id' => $ticket->ticket_id,
             'checked_in_at' => now(),
         ]);
+
+        // Sinkronkan timestamp audit trail ke tabel registrations
+        if (Schema::hasColumn('registrations', 'checked_in_at') && !$registration->checked_in_at) {
+            $registration->update(['checked_in_at' => now()]);
+        }
 
         return response()->json([
             'message' => "Check-in berhasil! Selamat datang, {$registration->user?->name}.",

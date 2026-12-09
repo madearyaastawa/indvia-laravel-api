@@ -7,6 +7,7 @@ use App\Models\Ticket;
 use App\Models\Transaction;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
 class PaymentController extends Controller
@@ -129,7 +130,11 @@ class PaymentController extends Controller
             ]);
 
             if ($registration) {
-                $registration->update(['status' => 'paid']);
+                $regUpdate = ['status' => 'paid'];
+                if (Schema::hasColumn('registrations', 'verified_at')) {
+                    $regUpdate['verified_at'] = $registration->verified_at ?? now();
+                }
+                $registration->update($regUpdate);
                 self::issueTickets($registration);
             }
         } elseif ($txStatus === 'pending') {
@@ -146,9 +151,13 @@ class PaymentController extends Controller
                 'payment_type' => $paymentType ?? $transaction->payment_type,
             ]);
             if ($registration && $registration->status !== 'paid') {
-                $registration->update([
+                $regUpdate = [
                     'status' => $txStatus === 'expire' ? 'expired' : 'cancelled',
-                ]);
+                ];
+                if (Schema::hasColumn('registrations', 'cancelled_at')) {
+                    $regUpdate['cancelled_at'] = $registration->cancelled_at ?? now();
+                }
+                $registration->update($regUpdate);
             }
         }
 
